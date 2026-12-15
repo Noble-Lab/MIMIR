@@ -1,0 +1,16 @@
+__pycache__/
+.ipynb_checkpoints/
+
+# Data, trained models and generated outputs (downloaded or produced by the notebooks)
+*.pkl
+*.hdf5
+*.pt
+*.tsv
+mart_export.txt
+splits*.json
+aes_redo_z/
+checkpoints/
+missing_values_data/
+saved_embeddings/
+scenarios_*/
+results/

@@ -34,10 +34,11 @@ def run_shared_finetune(
     modality_dropout_prob: float = 0.3,
     feature_mask_p_train: float = 0.2,
     feature_mask_p_val: float = 0.2,
-    alpha_mask_recon: float = 0.5,          # NEW: weight for masked vs overall recon in Phase 2
+    alpha_mask_recon: float = 0.5,          # weight for masked vs overall recon in Phase 2
     two_path_clean_for_contrast: bool = False,
     freeze_encoders_decoders: bool = False,
     verbose: bool = True,
+    fusion: str = "mean",                   # "mean" (original MIMIR) or "attention"
 ) -> Tuple[
     "MultiModalWithSharedSpace",
     Dict[str, List[float]],
@@ -49,6 +50,10 @@ def run_shared_finetune(
 ]:
     """
     Build the shared-space model from pretrained per-modality AEs and finetune it.
+
+    The AE architecture (e.g. 2-layer LeakyReLU encoders/decoders) is read from each AE's saved
+    config. fusion selects how available modalities are combined to impute another one
+    (see MultiModalWithSharedSpace).
 
     Returns:
         model, train_loss_hist, val_loss_hist, train_loader, val_loader, test_loader, opt
@@ -90,6 +95,7 @@ def run_shared_finetune(
         hidden_dims=hidden_dims,
         shared_dim=shared_dim,
         proj_depth=proj_depth,
+        fusion=fusion,
     ).to(device)
 
     # 4) (Optional) Freeze encoders/decoders
@@ -118,13 +124,13 @@ def run_shared_finetune(
             dataloader=train_loader,
             optimizer=opt,
             device=device,
-            mask_values=mask_values,                    # NEW
+            mask_values=mask_values,
             lambda_contrastive=lambda_contrast,
             lambda_recon=lambda_recon,
             lambda_impute=lambda_impute,
             modality_dropout_prob=modality_dropout_prob,
             feature_mask_p=feature_mask_p_train,
-            alpha_mask_recon=alpha_mask_recon,          # NEW
+            alpha_mask_recon=alpha_mask_recon,
             two_path_clean_for_contrast=two_path_clean_for_contrast,
         )
 
@@ -132,12 +138,12 @@ def run_shared_finetune(
             model=model,
             dataloader=val_loader,
             device=device,
-            mask_values=mask_values,                    # NEW
+            mask_values=mask_values,
             lambda_contrastive=lambda_contrast,
             lambda_recon=lambda_recon,
             lambda_impute=lambda_impute,
             feature_mask_p=feature_mask_p_val,
-            alpha_mask_recon=alpha_mask_recon,          # NEW
+            alpha_mask_recon=alpha_mask_recon,
             two_path_clean_for_contrast=two_path_clean_for_contrast,
         )
 
@@ -191,17 +197,21 @@ def load_shared_model(
     shared_dim: int,
     proj_depth: int,
     checkpoint_path: str,
-    map_location=None
+    map_location=None,
+    fusion: str = "mean",
 ):
     """
     Rebuild a MultiModalWithSharedSpace instance and load its weights.
+    fusion must match the one used for training ("mean" for the original MIMIR).
     """
+    kwargs = {} if fusion == "mean" else {"fusion": fusion}   # model_class may predate fusion
     model = model_class(
         encoders=encoders,
         decoders=decoders,
         hidden_dims=hidden_dims,
         shared_dim=shared_dim,
         proj_depth=proj_depth,
+        **kwargs,
     )
 
     model.load_state_dict(torch.load(checkpoint_path, map_location=map_location))
