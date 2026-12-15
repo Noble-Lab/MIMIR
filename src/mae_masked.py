@@ -13,13 +13,29 @@ import pandas as pd
 # Utilities
 ###############################################
 
-def build_mlp(dims: List[int], add_final_activation: bool=False, activation_dropout: float=0.0) -> nn.Sequential:
+ACTIVATIONS = {
+    "relu": nn.ReLU,
+    "leaky_relu": lambda: nn.LeakyReLU(negative_slope=0.1),
+    "gelu": nn.GELU,
+}
+
+
+def make_activation(name: str = "relu") -> nn.Module:
+    if name not in ACTIVATIONS:
+        raise ValueError(f"Unknown activation {name!r}; choose from {sorted(ACTIVATIONS)}")
+    return ACTIVATIONS[name]()
+
+
+def build_mlp(dims: List[int], add_final_activation: bool=False, activation_dropout: float=0.0,
+              activation: str = "relu") -> nn.Sequential:
+    """Linear layers with `activation` (+ optional dropout) BETWEEN them; the last layer is linear
+    unless add_final_activation. With a single layer (len(dims) == 2) there is no activation at all."""
     layers = []
     for i in range(len(dims) - 1):
         layers.append(nn.Linear(dims[i], dims[i+1]))
         is_last = (i == len(dims) - 2)
         if not is_last or add_final_activation:
-            layers.append(nn.ReLU())
+            layers.append(make_activation(activation))
             if activation_dropout > 0.0:
                 layers.append(nn.Dropout(p=activation_dropout))
     return nn.Sequential(*layers)
@@ -30,10 +46,11 @@ def build_mlp(dims: List[int], add_final_activation: bool=False, activation_drop
 
 class ModalityEncoder(nn.Module):
     """Encoder: input_dim -> ... -> hidden_dim (no shared projection here)."""
-    def __init__(self, dims: List[int], activation_dropout: float=0.0):
+    def __init__(self, dims: List[int], activation_dropout: float=0.0, activation: str = "relu"):
         super().__init__()
         assert len(dims) >= 2, "dims must include [input_dim, ..., hidden_dim]"
-        self.net = build_mlp(dims, add_final_activation=False, activation_dropout=activation_dropout)
+        self.net = build_mlp(dims, add_final_activation=False, activation_dropout=activation_dropout,
+                             activation=activation)
 
     def forward(self, x):
         return self.net(x)
@@ -84,10 +101,11 @@ class TiedDecoder(nn.Module):
 
 class ModalityDecoder(nn.Module):
     """Decoder: hidden_dim -> ... -> input_dim (untied)."""
-    def __init__(self, dims: List[int], activation_dropout: float=0.0):
+    def __init__(self, dims: List[int], activation_dropout: float=0.0, activation: str = "relu"):
         super().__init__()
         assert len(dims) >= 2, "dims must include [hidden_dim, ..., input_dim]"
-        self.net = build_mlp(dims, add_final_activation=False, activation_dropout=activation_dropout)
+        self.net = build_mlp(dims, add_final_activation=False, activation_dropout=activation_dropout,
+                             activation=activation)
 
     def forward(self, h):
         return self.net(h)
@@ -104,8 +122,9 @@ class ModalityAutoencoder(nn.Module):
                  tied: bool = False,
                  hidden_layers: List[int] = None,
                  input_dim: int = None,
-                 mask_value: float = 0.0,     # NEW: what we put in masked positions
-                 loss_on_masked: bool = True # NEW: whether to only use masked positions in loss
+                 mask_value: float = 0.0,     # what we put in masked positions
+                 loss_on_masked: bool = True, # whether to only use masked positions in loss
+                 activation: str = "relu",    # between layers of multi-layer encoders/decoders
                  ):
         super().__init__()
         self.denoising = denoising
@@ -115,7 +134,7 @@ class ModalityAutoencoder(nn.Module):
         self.loss_on_masked = loss_on_masked
         self._last_mask = None  # will store mask for the last forward pass
 
-        self.encoder = ModalityEncoder(encoder_dims, activation_dropout)
+        self.encoder = ModalityEncoder(encoder_dims, activation_dropout, activation=activation)
         if tied:
             assert input_dim is not None and hidden_layers is not None, \
                 "For tied decoder, pass input_dim and hidden_layers used by the encoder."
@@ -126,7 +145,7 @@ class ModalityAutoencoder(nn.Module):
                 activation_dropout=activation_dropout,
             )
         else:
-            self.decoder = ModalityDecoder(decoder_dims, activation_dropout)
+            self.decoder = ModalityDecoder(decoder_dims, activation_dropout, activation=activation)
 
     def _add_mask_noise(self, x):
         if not self.training or not self.denoising or self.mask_p <= 0.0:
@@ -302,6 +321,35 @@ class ReverseProjectionHead(nn.Module):
         return self.rproj(z)
 
 
+class AttentionFusion(nn.Module):
+    """
+    Target-specific attention over the shared embeddings of the available (source) modalities:
+      w_m = softmax_m( q_target . (K z_m) / sqrt(shared_dim) ),   z_fused = sum_m w_m z_m
+    One learned query per target modality; values are the embeddings themselves, so the fused
+    embedding stays in the shared space. Queries are zero-initialised, so training starts from
+    the uniform mean (the default MIMIR aggregation).
+    """
+    def __init__(self, modalities: List[str], shared_dim: int):
+        super().__init__()
+        self.shared_dim = shared_dim
+        self.key = nn.Linear(shared_dim, shared_dim, bias=False)
+        self.query = nn.ParameterDict({m: nn.Parameter(torch.zeros(shared_dim)) for m in modalities})
+
+    def weights(self, embeddings: Dict[str, torch.Tensor], target: str, sources: List[str]) -> torch.Tensor:
+        """[N, len(sources)] attention weights (rows sum to 1)."""
+        q = self.query[target]
+        scores = torch.stack([self.key(embeddings[m]) @ q for m in sources], dim=1) / self.shared_dim ** 0.5
+        return torch.softmax(scores, dim=1)
+
+    def forward(self, embeddings: Dict[str, torch.Tensor], target: str, sources: List[str]):
+        w = self.weights(embeddings, target, sources)
+        z_stack = torch.stack([embeddings[m] for m in sources], dim=1)   # N x S x D
+        return (w.unsqueeze(-1) * z_stack).sum(dim=1), w
+
+
+FUSION_TYPES = ("mean", "attention")
+
+
 class MultiModalWithSharedSpace(nn.Module):
     """
     Wraps pretrained per-modality autoencoders and inserts
@@ -310,6 +358,10 @@ class MultiModalWithSharedSpace(nn.Module):
     During finetuning, we:
       - compute recon loss on the outputs
       - compute contrastive loss on the shared embeddings across modalities
+
+    fusion: how the shared embeddings of the available modalities are combined to decode another
+      modality (imputation loss and inference). "mean" (default; the original MIMIR, no extra
+      parameters, so older checkpoints load unchanged) or "attention" (AttentionFusion).
     """
     def __init__(self,
                  encoders: Dict[str, ModalityEncoder],
@@ -317,10 +369,16 @@ class MultiModalWithSharedSpace(nn.Module):
                  hidden_dims: Dict[str, int],
                  shared_dim: int,
                  proj_depth: int=1,
-                 activation_dropout: float=0.0):
+                 activation_dropout: float=0.0,
+                 fusion: str = "mean"):
         super().__init__()
+        if fusion not in FUSION_TYPES:
+            raise ValueError(f"fusion must be one of {FUSION_TYPES}, got {fusion!r}")
         self.modalities = list(encoders.keys())
         self.shared_dim = shared_dim
+        self.fusion_type = fusion
+        if fusion == "attention":
+            self.fusion = AttentionFusion(self.modalities, shared_dim)
 
         self.encoders = nn.ModuleDict(encoders)
         self.decoders = nn.ModuleDict(decoders)
@@ -346,6 +404,12 @@ class MultiModalWithSharedSpace(nn.Module):
             reconstructions[mod] = x_recon
 
         return shared_embeddings, reconstructions, hidden_states
+
+    def fuse(self, embeddings: Dict[str, torch.Tensor], target: str, sources: List[str]) -> torch.Tensor:
+        """Combine the shared embeddings of `sources` for decoding `target`."""
+        if getattr(self, "fusion_type", "mean") == "attention":
+            return self.fusion(embeddings, target, sources)[0]
+        return torch.stack([embeddings[m] for m in sources], dim=0).mean(dim=0)
     
     
 ###############################################
@@ -459,7 +523,9 @@ def imputation_loss(
         if len(other) == 0:
             continue
 
-        z_mean = torch.stack([embeddings[m] for m in other], dim=0).mean(dim=0)
+        # mean of the other modalities (default) or the model's attention fusion
+        z_mean = model.fuse(embeddings, target, other) if hasattr(model, "fuse") \
+            else torch.stack([embeddings[m] for m in other], dim=0).mean(dim=0)
         h_hat_imp = model.rev_projections[target](z_mean)
         x_imp = model.decoders[target](h_hat_imp)
 
@@ -702,10 +768,15 @@ def build_pretrain_ae_for_modality(
     tied: bool = False,
     mask_value: float = 0.0,
     loss_on_masked: bool = True,
+    activation: str = "relu",
 ) -> Tuple[ModalityAutoencoder, int]:
     """
     Returns (autoencoder, hidden_dim). Example:
       input_dim=225, hidden_layers=[112, 56, 128] -> hidden_dim=128
+    activation ("relu" | "leaky_relu" | "gelu") is applied between encoder/decoder layers, so it
+    only has an effect when len(hidden_layers) > 1; e.g. the 2-layer LeakyReLU option is
+      hidden_layers=[2 * latent, latent], activation="leaky_relu".
+    Store "activation" in the saved config so load_modality_with_config rebuilds it.
     """
     hidden_dim = hidden_layers[-1]
 
@@ -723,6 +794,7 @@ def build_pretrain_ae_for_modality(
         input_dim=input_dim,
         mask_value=mask_value,
         loss_on_masked=loss_on_masked,
+        activation=activation,
     )
     return ae, hidden_dim
 
@@ -751,8 +823,9 @@ def load_modality_with_config(path: str, map_location=None):
         denoising=config.get('denoising', False),
         mask_p=config.get('mask_p', 0.0),
         tied=config.get('tied', False),
-        mask_value=config.get('mask_value', 0.0),          # NEW
-        loss_on_masked=config.get('loss_on_masked', True)  # NEW
+        mask_value=config.get('mask_value', 0.0),
+        loss_on_masked=config.get('loss_on_masked', True),
+        activation=config.get('activation', 'relu'),        # absent in older checkpoints
     )
     ae.load_state_dict(data['state_dict'])
     return ae, hidden_dim, config

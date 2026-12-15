@@ -136,17 +136,27 @@ def impute_missing_values(
                 z = model.projections[mod](h)
                 shared_all[mod] = z
 
-            # 3) reconstruct each modality from shared mean over *all* modalities
-            # (can later change this to a more complex fusion if desired)
             all_shared_mods = list(shared_all.keys())
             if len(all_shared_mods) == 0:
                 continue
 
-            # 3) reconstruct each modality using a self-weighted combination of z's
-            #self_weight=10.0
+            # 3) reconstruct each modality from a self-weighted combination of the
+            #    shared embeddings of all modalities (own embedding weighted by self_weight)
             for target_mod in modalities_used:
                 if target_mod not in shared_all:
                     # should not happen here, but just in case
+                    continue
+
+                others = [m for m in all_shared_mods if m != target_mod]
+                if getattr(model, "fusion_type", "mean") == "attention" and others:
+                    # self_weight on the modality's own embedding, weight len(others) on the
+                    # attention-fused embedding of the others (with mean fusion this is exactly
+                    # the weighting below)
+                    z_others = model.fuse(shared_all, target_mod, others)
+                    z_weighted = (self_weight * shared_all[target_mod] + len(others) * z_others) \
+                        / (self_weight + len(others))
+                    x_imp = model.decoders[target_mod](model.rev_projections[target_mod](z_weighted))
+                    preds_torch[target_mod].append(x_imp.cpu())
                     continue
 
                 # build unnormalized weights
@@ -193,10 +203,10 @@ def mask_and_predict(
     samples: List[str],
     masking_policy: str = "random",
     use_modalities: Optional[List[str]] = None,
-    mask_modalities: Optional[List[str]] = None,   # NEW
-    low_vals_alpha: float = 1.0,                   # NEW
-    low_vals_transform: str = "rank",              # NEW
-    seed: int = 0,                                 # NEW
+    mask_modalities: Optional[List[str]] = None,
+    low_vals_alpha: float = 1.0,
+    low_vals_transform: str = "rank",
+    seed: int = 0,
     masking_fraction: float = 0.2,
     batch_size: int = 128,
     device: torch.device = torch.device("cpu"),
@@ -311,9 +321,7 @@ def mask_and_predict(
     pred_dfs: Dict[str, pd.DataFrame] = {}
     corrupt_dfs: Dict[str, pd.DataFrame] = {}
 
-    # impute_missing_values may potentially drop some samples → use its ordering
-    # remember to double check this
-    # (we assume for now that MultiOmicDataset uses the same sample set)
+    # use the sample ordering returned by impute_missing_values
     for mod in use_modalities:
         if mod not in imputed_raw:
             # could not reconstruct this modality for some reason

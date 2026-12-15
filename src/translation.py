@@ -78,7 +78,9 @@ def impute_missing_modalities_for_scenario(
                 if len(other_mods) == 0:
                     continue  # cannot impute
 
-                z_mean = torch.stack([shared_all[m] for m in other_mods], dim=0).mean(dim=0)
+                # mean of the present modalities (default) or the model's attention fusion
+                z_mean = model.fuse(shared_all, target_mod, other_mods) if hasattr(model, "fuse") \
+                    else torch.stack([shared_all[m] for m in other_mods], dim=0).mean(dim=0)
                 h_hat = model.rev_projections[target_mod](z_mean)
                 x_imp = model.decoders[target_mod](h_hat)
                 preds_torch[target_mod].append(x_imp.cpu())
@@ -205,8 +207,8 @@ def all_possible_imputation(
     additional missing modalities.
 
     For each target modality t:
-      - pick missing_others subset of (all_modalities \ {t})
-      - present = (all_modalities \ {t}) \ missing_others
+      - pick missing_others subset of (all_modalities - {t})
+      - present = (all_modalities - {t}) - missing_others
       - impute t from present
 
     Returns:
